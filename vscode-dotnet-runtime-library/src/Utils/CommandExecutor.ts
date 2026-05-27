@@ -54,6 +54,7 @@ import { IEventStream } from '../EventStream/EventStream';
 import { IWindowDisplayWorker } from '../EventStream/IWindowDisplayWorker';
 import { IVSCodeExtensionContext } from '../IVSCodeExtensionContext';
 import { LocalMemoryCacheSingleton } from '../LocalMemoryCacheSingleton';
+import { CacheableCommand } from '../LocalMemoryCacheSingleton';
 import { CommandExecutorResult } from './CommandExecutorResult';
 import { FileUtilities } from './FileUtilities';
 import { ICommandExecutor } from './ICommandExecutor';
@@ -469,6 +470,14 @@ ${stderr}`));
             {
                 return cachedResult;
             }
+
+            // In-flight deduplication: if the same command is already being executed,
+            // reuse its promise instead of spawning a duplicate subprocess.
+            const inFlightResult = LocalMemoryCacheSingleton.getInstance().getInFlightCommand({ command, options } as CacheableCommand, this.context);
+            if (inFlightResult)
+            {
+                return inFlightResult;
+            }
         }
 
         if (command.runUnderSudo && os.platform() === 'linux')
@@ -514,37 +523,57 @@ ${stderr}`));
                 });
             }
 
-            const commandStartTime = process.hrtime.bigint();
-            const commandResult: CommandExecutorResult = await promisify(proc.exec)(fullCommandString, options).then(
-                fulfilled =>
+            const executeNormal = async (): Promise<CommandExecutorResult> =>
+            {
+                const commandStartTime = process.hrtime.bigint();
+                const commandResult: CommandExecutorResult = await promisify(proc.exec)(fullCommandString, options).then(
+                    fulfilled =>
+                    {
+                        // If any status besides 0 is returned, an error is thrown by nodejs
+                        return { stdout: fulfilled.stdout?.toString() ?? '', stderr: fulfilled.stderr?.toString() ?? '', status: '0' };
+                    },
+                    rejected => // Rejected object: error type with stderr : Buffer, stdout : Buffer ... with .code (number) or .signal (string)}
+                    { // see https://nodejs.org/api/child_process.html#child_processexeccommand-options-callback
+                        // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
+                        const result = { stdout: rejected?.stdout?.toString() ?? '', stderr: rejected?.stderr?.toString() ?? '', status: rejected?.code?.toString() ?? rejected?.signal?.toString() ?? '' };
+                        if (terminalFailure)
+                        {
+                            this.logCommandResult(result, fullCommandString, commandStartTime, command.commandRoot);
+                            throw rejected ?? new Error(`Spawning ${fullCommandString} failed with an unspecified error.`); // according to nodejs spec, this should never be possible
+                        }
+                        else
+                        {
+                            // signal is a string or obj, code is a number
+                            return result;
+                        }
+                    }
+                );
+
+                this.logCommandResult(commandResult, fullCommandString, commandStartTime, command.commandRoot);
+
+                if (useCache)
                 {
-                    // If any status besides 0 is returned, an error is thrown by nodejs
-                    return { stdout: fulfilled.stdout?.toString() ?? '', stderr: fulfilled.stderr?.toString() ?? '', status: '0' };
-                },
-                rejected => // Rejected object: error type with stderr : Buffer, stdout : Buffer ... with .code (number) or .signal (string)}
-                { // see https://nodejs.org/api/child_process.html#child_processexeccommand-options-callback
-                    // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
-                    const result = { stdout: rejected?.stdout?.toString() ?? '', stderr: rejected?.stderr?.toString() ?? '', status: rejected?.code?.toString() ?? rejected?.signal?.toString() ?? '' };
-                    if (terminalFailure)
-                    {
-                        this.logCommandResult(result, fullCommandString, commandStartTime, command.commandRoot);
-                        throw rejected ?? new Error(`Spawning ${fullCommandString} failed with an unspecified error.`); // according to nodejs spec, this should never be possible
-                    }
-                    else
-                    {
-                        // signal is a string or obj, code is a number
-                        return result;
-                    }
+                    LocalMemoryCacheSingleton.getInstance().putCommand({ command, options }, commandResult, this.context);
                 }
-            );
+                return commandResult;
+            };
 
-            this.logCommandResult(commandResult, fullCommandString, commandStartTime, command.commandRoot);
-
+            // Register the execution as in-flight so concurrent identical calls share this promise
             if (useCache)
             {
-                LocalMemoryCacheSingleton.getInstance().putCommand({ command, options }, commandResult, this.context);
+                const cacheableKey = { command, options } as CacheableCommand;
+                const executionPromise = executeNormal();
+                LocalMemoryCacheSingleton.getInstance().setInFlightCommand(cacheableKey, executionPromise, this.context);
+                executionPromise.finally(() =>
+                {
+                    LocalMemoryCacheSingleton.getInstance().removeInFlightCommand(cacheableKey);
+                }).catch(() => { /* Errors are propagated via the returned executionPromise */ });
+                return executionPromise;
             }
-            return commandResult;
+            else
+            {
+                return executeNormal();
+            }
         }
     }
 

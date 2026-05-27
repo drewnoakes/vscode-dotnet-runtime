@@ -1208,6 +1208,17 @@ export class CacheGetEvent extends DotnetCustomMessageEvent
     };
 }
 
+export class CacheInFlightHitEvent extends DotnetCustomMessageEvent
+{
+    public readonly eventName = 'CacheInFlightHitEvent';
+    constructor(public readonly eventMessage: string, public readonly indexStr: string) { super(eventMessage); }
+
+    public getProperties()
+    {
+        return { Message: this.eventMessage, indexStr: this.indexStr, ...getDisabledTelemetryOnChance(1) };
+    };
+}
+
 export class DotnetFindPathLookupSetting extends DotnetCustomMessageEvent
 {
     public readonly eventName = 'DotnetFindPathLookupSetting';

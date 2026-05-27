@@ -7,8 +7,9 @@ import * as lodash from 'lodash';
 
 import { DOTNET_INFORMATION_CACHE_DURATION_MS } from '../../Acquisition/CacheTimeConstants';
 import { DotnetResolver } from '../../Acquisition/DotnetResolver';
-import { CacheAliasCreated, CacheGetEvent, CachePutEvent } from '../../EventStream/EventStreamEvents';
+import { CacheAliasCreated, CacheGetEvent, CacheInFlightHitEvent, CachePutEvent } from '../../EventStream/EventStreamEvents';
 import { LocalMemoryCacheMetadata, LocalMemoryCacheSingleton } from '../../LocalMemoryCacheSingleton';
+import { CommandExecutorResult } from '../../Utils/CommandExecutorResult';
 import { WebRequestWorkerSingleton } from '../../Utils/WebRequestWorkerSingleton';
 import { MockCommandExecutor, MockEventStream } from '../mocks/MockObjects';
 import { getMockAcquisitionContext, getMockUtilityContext } from './TestUtility';
@@ -241,5 +242,113 @@ suite('LocalMemoryCacheSingleton Unit Tests', function ()
             'some-value',
             'Unrelated cache entries should not be affected'
         );
+    });
+
+    test('In-flight dedup returns the same promise for identical concurrent commands', async () =>
+    {
+        const commandKey = {
+            command: {
+                commandRoot: 'dotnet',
+                commandParts: ['--list-runtimes', '--arch', 'x64'],
+                runUnderSudo: false
+            },
+            options: { dotnetInstallToolCacheTtlMs: cacheTime }
+        };
+
+        let resolvePromise: (value: CommandExecutorResult) => void;
+        const sharedPromise = new Promise<CommandExecutorResult>((resolve) =>
+        {
+            resolvePromise = resolve;
+        });
+
+        // Register an in-flight command
+        LocalMemoryCacheSingleton.getInstance().setInFlightCommand(commandKey, sharedPromise, mockContext);
+
+        // A second lookup should return the same promise
+        const inFlightResult = LocalMemoryCacheSingleton.getInstance().getInFlightCommand(commandKey, mockContext);
+        assert.isDefined(inFlightResult, 'The in-flight promise should be found');
+        assert.strictEqual(inFlightResult, sharedPromise, 'The same promise should be returned');
+
+        // Verify the in-flight hit event was emitted
+        const inFlightHitEvent = eventStream.events.find(event => event instanceof CacheInFlightHitEvent);
+        assert.exists(inFlightHitEvent, 'An in-flight hit event should be emitted');
+
+        // Resolve and verify cleanup
+        resolvePromise!({ stdout: 'Microsoft.NETCore.App 9.0.0', stderr: '', status: '0' });
+        await sharedPromise;
+        LocalMemoryCacheSingleton.getInstance().removeInFlightCommand(commandKey);
+
+        const afterRemoval = LocalMemoryCacheSingleton.getInstance().getInFlightCommand(commandKey, mockContext);
+        assert.isUndefined(afterRemoval, 'After removal, no in-flight promise should exist');
+    });
+
+    test('In-flight dedup returns undefined when no command is in flight', async () =>
+    {
+        const commandKey = {
+            command: {
+                commandRoot: 'dotnet',
+                commandParts: ['--list-sdks', '--arch', 'x64'],
+                runUnderSudo: false
+            },
+            options: { dotnetInstallToolCacheTtlMs: cacheTime }
+        };
+
+        const result = LocalMemoryCacheSingleton.getInstance().getInFlightCommand(commandKey, mockContext);
+        assert.isUndefined(result, 'No in-flight promise should exist when none was registered');
+    });
+
+    test('Invalidate clears in-flight commands', async () =>
+    {
+        const commandKey = {
+            command: {
+                commandRoot: 'dotnet',
+                commandParts: ['--list-runtimes'],
+                runUnderSudo: false
+            },
+            options: { dotnetInstallToolCacheTtlMs: cacheTime }
+        };
+
+        const promise = Promise.resolve({ stdout: '', stderr: '', status: '0' } as CommandExecutorResult);
+        LocalMemoryCacheSingleton.getInstance().setInFlightCommand(commandKey, promise, mockContext);
+
+        LocalMemoryCacheSingleton.getInstance().invalidate(mockContext);
+
+        const result = LocalMemoryCacheSingleton.getInstance().getInFlightCommand(commandKey, mockContext);
+        assert.isUndefined(result, 'In-flight promises should be cleared after invalidate');
+    });
+
+    test('In-flight dedup works with command aliases', async () =>
+    {
+        const originalPath = 'dotnet';
+        const aliasPath = 'C:\\Program Files\\dotnet\\dotnet.exe';
+
+        const commandKey = {
+            command: {
+                commandRoot: originalPath,
+                commandParts: ['--list-runtimes'],
+                runUnderSudo: false
+            },
+            options: { dotnetInstallToolCacheTtlMs: cacheTime }
+        };
+
+        const promise = Promise.resolve({ stdout: 'Microsoft.NETCore.App 9.0.0', stderr: '', status: '0' } as CommandExecutorResult);
+        LocalMemoryCacheSingleton.getInstance().setInFlightCommand(commandKey, promise, mockContext);
+
+        // Alias the command root
+        LocalMemoryCacheSingleton.getInstance().aliasCommandAsAnotherCommandRoot(aliasPath, originalPath, eventStream);
+
+        // Look up using the alias path - should find the in-flight promise
+        const aliasKey = {
+            command: {
+                commandRoot: aliasPath,
+                commandParts: ['--list-runtimes'],
+                runUnderSudo: false
+            },
+            options: { dotnetInstallToolCacheTtlMs: cacheTime }
+        };
+
+        const result = LocalMemoryCacheSingleton.getInstance().getInFlightCommand(aliasKey, mockContext);
+        assert.isDefined(result, 'The in-flight promise should be found via alias');
+        assert.strictEqual(result, promise, 'The same promise should be returned via alias');
     });
 });

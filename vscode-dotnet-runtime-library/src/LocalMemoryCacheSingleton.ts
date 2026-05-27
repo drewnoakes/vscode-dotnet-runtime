@@ -7,7 +7,7 @@
 import * as nodeCache from 'node-cache';
 import { IAcquisitionWorkerContext } from "./Acquisition/IAcquisitionWorkerContext";
 import { IEventStream } from './EventStream/EventStream';
-import { CacheAliasCreated, CacheClearEvent, CacheGetEvent, CachePutEvent } from "./EventStream/EventStreamEvents";
+import { CacheAliasCreated, CacheClearEvent, CacheGetEvent, CacheInFlightHitEvent, CachePutEvent } from "./EventStream/EventStreamEvents";
 import { CommandExecutor } from "./Utils/CommandExecutor";
 import { CommandExecutorCommand } from "./Utils/CommandExecutorCommand";
 import { CommandExecutorResult } from "./Utils/CommandExecutorResult";
@@ -32,6 +32,12 @@ export class LocalMemoryCacheSingleton
     protected cache: nodeCache = new nodeCache();
 
     private commandRootAliases: Map<string, string> = new Map<string, string>();
+
+    /**
+     * Tracks in-flight command executions so that concurrent identical subprocess
+     * calls coalesce onto a single promise instead of spawning duplicate processes.
+     */
+    private inFlightCommands: Map<string, Promise<CommandExecutorResult>> = new Map<string, Promise<CommandExecutorResult>>();
 
     protected constructor(public readonly timeToLiveMultiplier = 1)
     {
@@ -108,6 +114,51 @@ export class LocalMemoryCacheSingleton
     }
 
     /**
+     * Returns the in-flight promise for a command if one is already executing, or undefined if not.
+     * Used for in-flight deduplication to avoid spawning duplicate subprocesses.
+     */
+    public getInFlightCommand(key: CacheableCommand, context: IAcquisitionWorkerContext): Promise<CommandExecutorResult> | undefined
+    {
+        if (this.commandRootAliases.has(key.command.commandRoot))
+        {
+            key.command.commandRoot = this.commandRootAliases.get(key.command.commandRoot) ?? key.command.commandRoot;
+        }
+        const cacheKey = this.cacheableCommandToKey(key);
+        const inFlight = this.inFlightCommands.get(cacheKey);
+        if (inFlight)
+        {
+            context.eventStream.post(new CacheInFlightHitEvent(`In-flight dedup hit at ${new Date().toISOString()}`, cacheKey));
+        }
+        return inFlight;
+    }
+
+    /**
+     * Registers an in-flight promise for a command so that concurrent callers can coalesce onto the same result.
+     */
+    public setInFlightCommand(key: CacheableCommand, promise: Promise<CommandExecutorResult>, context: IAcquisitionWorkerContext): void
+    {
+        if (this.commandRootAliases.has(key.command.commandRoot))
+        {
+            key.command.commandRoot = this.commandRootAliases.get(key.command.commandRoot) ?? key.command.commandRoot;
+        }
+        const cacheKey = this.cacheableCommandToKey(key);
+        this.inFlightCommands.set(cacheKey, promise);
+    }
+
+    /**
+     * Removes an in-flight command entry after execution completes (success or failure).
+     */
+    public removeInFlightCommand(key: CacheableCommand): void
+    {
+        if (this.commandRootAliases.has(key.command.commandRoot))
+        {
+            key.command.commandRoot = this.commandRootAliases.get(key.command.commandRoot) ?? key.command.commandRoot;
+        }
+        const cacheKey = this.cacheableCommandToKey(key);
+        this.inFlightCommands.delete(cacheKey);
+    }
+
+    /**
      *
      * @param commandRootAlias The root of the command that will result in the same output. Example: if we know "dotnet" is "C:\\Program Files\\dotnet\\dotnet.exe"
      * @param aliasedCommandRoot The identical command that had likely already been cached.
@@ -125,6 +176,7 @@ export class LocalMemoryCacheSingleton
     {
         context?.eventStream.post(new CacheClearEvent(`Wiping the cache at ${new Date().toISOString()}`));
         this.cache.flushAll();
+        this.inFlightCommands.clear();
     }
 
     /**
